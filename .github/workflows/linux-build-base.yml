@@ -579,11 +579,17 @@ jobs:
           ctest --output-on-failure
 
   faiss-gpu:
-    # Builds FAISS GPU with cuVS, which the adapters build leaves out.
-    name: Linux release with FAISS GPU
+    # Builds FAISS GPU with cuVS, which the adapters build leaves out. The
+    # adapters profile enables cuDF and Wave, so the cuDF OFF variant turns
+    # both off to build cuVS with its own RMM and kvikio.
+    name: Linux release with FAISS GPU (cuDF ${{ matrix.cudf }})
     if: ${{ inputs.is-full-mode && ! inputs.use-clang && !github.event.repository.fork }}
     runs-on: 32-core-ubuntu
     container: ghcr.io/facebookincubator/velox-dev:adapters
+    strategy:
+      fail-fast: false
+      matrix:
+        cudf: ['ON', 'OFF']
     defaults:
       run:
         shell: bash
@@ -648,6 +654,7 @@ jobs:
           CUDA_ARCHITECTURES: 70
           CUDA_COMPILER: /usr/local/cuda-${CUDA_VERSION}/bin/nvcc
           CUDA_FLAGS: -ccbin /opt/rh/gcc-toolset-14/root/usr/bin
+          FAISS_GPU_CUDF: ${{ matrix.cudf }}
         run: |
           BUILD_PROFILE=adapters source .github/scripts/cmake-flags.sh
           # The image's OpenZL package references zstd and LZ4 targets that it
@@ -659,6 +666,10 @@ jobs:
             -Dopenzl_SOURCE=BUNDLED
             -DPython_EXECUTABLE=/usr/bin/python3.12
           )
+          if [[ "${FAISS_GPU_CUDF}" == "OFF" ]]; then
+            # Later -D flags override the adapters profile's.
+            EXTRA_CMAKE_FLAGS+=(-DVELOX_ENABLE_CUDF=OFF -DVELOX_ENABLE_WAVE=OFF)
+          fi
           source /opt/rh/gcc-toolset-14/enable
           export CC=gcc CXX=g++
           ccache -sz

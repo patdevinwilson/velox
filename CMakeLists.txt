@@ -601,15 +601,20 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF OR VELOX_ENABLE_FAISS_GPU)
   )
     string(APPEND CMAKE_CUDA_FLAGS " -Wno-deprecated-gpu-targets")
   endif()
-  if(VELOX_ENABLE_CUDF)
+  # enable_language(CUDA) sets CMAKE_CUDA_ARCHITECTURES to the compiler's
+  # default when it is not set, which is SM 52 for CUDA 12.9. That is below
+  # what cuDF and cuVS (NN-descent) need, so check it here.
+  if(VELOX_ENABLE_CUDF OR VELOX_ENABLE_FAISS_GPU)
     foreach(arch ${CMAKE_CUDA_ARCHITECTURES})
       if(arch LESS 70)
         message(
           FATAL_ERROR
-          "CUDA architecture ${arch} is below 70. CUDF requires Volta (SM 70) or newer GPUs."
+          "CUDA architecture ${arch} is below 70. cuDF and cuVS require Volta (SM 70) or newer GPUs. Set -DCMAKE_CUDA_ARCHITECTURES to the architecture of the target GPU, for example 70, 80 or native."
         )
       endif()
     endforeach()
+  endif()
+  if(VELOX_ENABLE_CUDF)
     set(VELOX_ENABLE_ARROW ON)
     velox_set_source(cudf)
     velox_resolve_dependency(cudf)

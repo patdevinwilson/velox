@@ -44,6 +44,13 @@ Use `-DPython_EXECUTABLE=/path/to/python` to select an interpreter.
 For CUDA 13.1 and newer, install `cuda-tile[tileiras]` in that Python environment
 before configuring.
 
+Set `-DCMAKE_CUDA_ARCHITECTURES` explicitly to the architecture of the target
+GPU, for example `70` for V100, `75` for T4, `80` for A100, `90` for H100, or
+`native` to use the GPUs installed on the build machine. cuVS needs SM 70 or
+newer. If the variable is not set, CMake picks the compiler's default, which is
+SM 52 for CUDA 12.9, and the configure fails with an error naming the
+architecture.
+
 ### Configuring Velox-cuDF
 
 Velox-cuDF provides several configuration properties to control GPU execution behavior, memory management, and debugging. These configurations are available when compiled with cuDF support and can be set via Velox's configuration system. For a complete list of cuDF-specific configuration properties and their descriptions, see the [Cudf-specific Configuration section](https://velox-lib.io/docs/configs.html#cudf-specific-configuration-experimental) in the Velox configuration documentation.

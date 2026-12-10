@@ -193,16 +193,8 @@ option(
 )
 option(VELOX_SIMDJSON_SKIPUTF8VALIDATION "Skip simdjson utf8 validation in JSON parsing" OFF)
 option(VELOX_ENABLE_FAISS "Build faiss vector search support" OFF)
-option(
-  VELOX_ENABLE_CUVS
-  "Build cuVS GPU vector search support. Works with or without VELOX_ENABLE_CUDF."
-  OFF
-)
-option(
-  VELOX_ENABLE_FAISS_GPU
-  "Build faiss GPU indexes backed by cuVS. Enables VELOX_ENABLE_CUVS. Works with or without VELOX_ENABLE_CUDF."
-  OFF
-)
+option(VELOX_ENABLE_CUVS "Build cuVS GPU vector search support." OFF)
+option(VELOX_ENABLE_FAISS_GPU "Build faiss GPU indexes backed by cuVS." OFF)
 option(VELOX_ENABLE_PYTHON_CALL "Build the operator that runs Python functions" OFF)
 option(VELOX_ENABLE_TORCHWAVE "Build TorchWave experimental subsystem." OFF)
 option(VELOX_ENABLE_CXL "Build CXL experimental memory subsystem (Linux only)." OFF)
@@ -588,12 +580,22 @@ if(ENABLE_ALL_WARNINGS)
 endif()
 
 if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF OR VELOX_ENABLE_CUVS)
+  # Determine CUDA_ARCHITECTURES automatically.
+  cmake_policy(SET CMP0104 NEW)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND (VELOX_ENABLE_CUDF OR VELOX_ENABLE_CUVS))
+    # Avoid CMake defaulting to SM 52 on CUDA 12.x, which is below the minimum
+    # supported by cuDF and cuVS.
+    set(CMAKE_CUDA_ARCHITECTURES 70)
+    message(
+      STATUS
+      "CMAKE_CUDA_ARCHITECTURES not set; defaulting to ${CMAKE_CUDA_ARCHITECTURES}. "
+      "Pass -DCMAKE_CUDA_ARCHITECTURES=<arch> (e.g. 70, 75, 80, 90, or native) to override."
+    )
+  endif()
   enable_language(CUDA)
   # Use same C++ standard throughout
   set(CMAKE_CUDA_STANDARD ${CMAKE_CXX_STANDARD})
   set(CMAKE_CUDA_STANDARD_REQUIRED ${CMAKE_CXX_STANDARD_REQUIRED})
-  # Determine CUDA_ARCHITECTURES automatically.
-  cmake_policy(SET CMP0104 NEW)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     # it will fail later in the build otherwise
     message(FATAL_ERROR "-DCMAKE_CUDA_ARCHITECTURES= must be set")
@@ -609,15 +611,16 @@ if(VELOX_ENABLE_WAVE OR VELOX_ENABLE_CUDF OR VELOX_ENABLE_CUVS)
   )
     string(APPEND CMAKE_CUDA_FLAGS " -Wno-deprecated-gpu-targets")
   endif()
-  # enable_language(CUDA) sets CMAKE_CUDA_ARCHITECTURES to the compiler's
-  # default when it is not set, which is SM 52 for CUDA 12.9. That is below
-  # what cuDF and cuVS (NN-descent) need, so check it here.
   if(VELOX_ENABLE_CUDF OR VELOX_ENABLE_CUVS)
+    set(VELOX_MIN_CUDA_ARCH 70)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0.0)
+      set(VELOX_MIN_CUDA_ARCH 75)
+    endif()
     foreach(arch ${CMAKE_CUDA_ARCHITECTURES})
-      if(arch LESS 70)
+      if(arch LESS ${VELOX_MIN_CUDA_ARCH})
         message(
           FATAL_ERROR
-          "CUDA architecture ${arch} is below 70. cuDF and cuVS require Volta (SM 70) or newer GPUs. Set -DCMAKE_CUDA_ARCHITECTURES to the architecture of the target GPU, for example 70, 80 or native."
+          "CUDA architecture ${arch} is below ${VELOX_MIN_CUDA_ARCH}. cuDF and cuVS require SM ${VELOX_MIN_CUDA_ARCH} or newer for CUDA ${CMAKE_CUDA_COMPILER_VERSION}. Set -DCMAKE_CUDA_ARCHITECTURES to the architecture of the target GPU, for example 70 (CUDA 12), 75, 80, 90, or native."
         )
       endif()
     endforeach()

@@ -34,24 +34,8 @@ Velox-cuDF builds are included in Velox CI as part of the [adapters build](https
 
 ### Building GPU vector indexes
 
-Enable `VELOX_ENABLE_CUVS=ON` to build cuVS, or `VELOX_ENABLE_FAISS_GPU=ON`
-(which enables `VELOX_ENABLE_CUVS`) to use cuVS-backed FAISS vector indexes.
-With `VELOX_ENABLE_FAISS_GPU=ON`, also enable `VELOX_ENABLE_FAISS=ON` for local
-vector indexes, `VELOX_ENABLE_NIMBLE=ON` for Nimble vector indexes, or both.
-cuVS does not need `VELOX_ENABLE_CUDF`: without it, cuVS brings its own RMM and
-kvikio.
-
-A bundled cuVS build requires Python 3.10 or later for kernel generation.
-Use `-DPython_EXECUTABLE=/path/to/python` to select an interpreter.
-For CUDA 13.1 and newer, install `cuda-tile[tileiras]` in that Python environment
-before configuring.
-
-Set `-DCMAKE_CUDA_ARCHITECTURES` explicitly to the architecture of the target
-GPU, for example `70` for V100, `75` for T4, `80` for A100, `90` for H100, or
-`native` to use the GPUs installed on the build machine. cuVS needs SM 70 or
-newer. If the variable is not set, CMake picks the compiler's default, which is
-SM 52 for CUDA 12.9, and the configure fails with an error naming the
-architecture.
+See [velox/common/vectorindex/README.md](../../common/vectorindex/README.md) for
+building cuVS and FAISS GPU vector indexes (with or without `VELOX_ENABLE_CUDF`).
 
 ### Configuring Velox-cuDF
 

@@ -23,6 +23,7 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/common/vectorindex/FaissLocalVectorIndex.h"
 #include "velox/core/FixedPointPlanNodes.h"
+#include "velox/exec/tests/VectorSearchTestAccelerator.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/HiveConnectorTestBase.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
@@ -263,6 +264,7 @@ class VectorSearchTest : public HiveConnectorTestBase {
     auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
     queryCtx->setRegistry(
         common::vectorindex::LocalVectorIndexFormat::kRegistryKey, formats);
+    addVectorSearchTestAccelerator(*queryCtx);
     return queryCtx;
   }
 

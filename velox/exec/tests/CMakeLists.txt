@@ -226,6 +226,7 @@ if(VELOX_ENABLE_FAISS)
     velox_exec_VectorSearchJoinTest
     VectorSearchJoinTest.cpp
     VectorSearchTest.cpp
+    VectorSearchCpuAccelerator.cpp
     Main.cpp
   )
   add_test(

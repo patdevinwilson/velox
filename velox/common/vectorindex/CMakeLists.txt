@@ -35,6 +35,30 @@ velox_link_libraries(
   Folly::folly
 )
 
+# The FAISS GPU code that local indexes and Nimble share. A separate library,
+# so that velox_vector_index needs no CUDA.
+if(VELOX_ENABLE_FAISS_GPU)
+  velox_add_library(
+    velox_faiss_gpu
+    GpuFaissDevice.cpp
+    GpuFaissIndex.cpp
+    HEADERS
+    GpuFaissDevice.h
+    GpuFaissIndex.h
+  )
+
+  # FAISS GPU headers include RAFT, whose include paths come through cuVS.
+  velox_link_libraries(
+    velox_faiss_gpu
+    velox_exception
+    FAISS::faiss
+    OpenMP::OpenMP_CXX
+    CUDA::cudart
+    cuvs::cuvs
+    cuvs::cuvs_cpp_headers
+  )
+endif()
+
 if(VELOX_ENABLE_FAISS)
   velox_add_library(
     velox_vector_index

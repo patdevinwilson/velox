@@ -125,9 +125,9 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   /// 'bytes' must outlive it. 'searchOptions', search settings only (see
   /// LocalVectorIndexOptions::parseSearch), override the ones recorded in the
   /// index: 'ivf.nprobe' for IVF types, capped at the number of lists, and
-  /// 'hnsw.efSearch' for kHnswSq. Throws a user error if 'bytes' is not such
-  /// a local index, if an embedding has kPaddingId, or for a setting that does
-  /// not apply to its kind. A local index has at least one embedding.
+  /// 'hnsw.efSearch' for kHnswSq and kCagra. Throws a user error if 'bytes' is
+  /// not such a local index, if an embedding has kPaddingId, or for a setting
+  /// that does not apply to its kind. A local index has at least one embedding.
   FaissLocalVectorIndex(
       std::string_view bytes,
       VectorIndexMetric metric,

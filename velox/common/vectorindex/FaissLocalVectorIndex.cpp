@@ -131,6 +131,17 @@ std::unique_ptr<faiss::Index> makeIndex(
       graph->hnsw.efSearch = options.efSearch.value_or(kDefaultEfSearch);
       return withIds(std::move(graph));
     }
+    case VectorIndexKind::kCagra: {
+      // Stored as IndexHNSWCagra, wrapped so the embeddings keep their ids. A
+      // device build stores only the CAGRA graph, as level 0. The CPU build
+      // adds the embeddings to an HNSW graph, whose level 0 a GPU can read as
+      // a CAGRA graph.
+      auto graph = std::make_unique<faiss::IndexHNSWCagra>(
+          dimension, options.m.value_or(kDefaultM), metric);
+      graph->hnsw.efConstruction = kDefaultEfConstruction;
+      graph->hnsw.efSearch = options.efSearch.value_or(kDefaultEfSearch);
+      return withIds(std::move(graph));
+    }
   }
   VELOX_UNREACHABLE();
 }
@@ -140,6 +151,9 @@ std::unique_ptr<faiss::Index> makeIndex(
 // error for any other FAISS index.
 std::pair<VectorIndexKind, faiss::Index*> classify(faiss::Index* index) {
   if (auto* idMap = dynamic_cast<faiss::IndexIDMap*>(index)) {
+    if (dynamic_cast<faiss::IndexHNSWCagra*>(idMap->index)) {
+      return {VectorIndexKind::kCagra, idMap->index};
+    }
     if (dynamic_cast<faiss::IndexHNSWSQ*>(idMap->index)) {
       return {VectorIndexKind::kHnswSq, idMap->index};
     }

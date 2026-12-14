@@ -59,7 +59,8 @@ TEST_F(FaissLocalVectorIndexTest, search) {
        {VectorIndexKind::kFlat,
         VectorIndexKind::kIvfFlat,
         VectorIndexKind::kIvfSq,
-        VectorIndexKind::kHnswSq}) {
+        VectorIndexKind::kHnswSq,
+        VectorIndexKind::kCagra}) {
     SCOPED_TRACE(VectorIndexKindName::toName(kind));
     const auto bytes = build(kind);
     const FaissLocalVectorIndex index(

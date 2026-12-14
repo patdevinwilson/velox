@@ -87,6 +87,20 @@ if(VELOX_ENABLE_FAISS)
     OpenMP::OpenMP_CXX
   )
 
+  if(VELOX_ENABLE_FAISS_GPU)
+    velox_add_library(velox_vector_index_gpu GpuLocalVectorIndex.cpp HEADERS GpuLocalVectorIndex.h)
+
+    velox_link_libraries(
+      velox_vector_index_gpu
+      velox_vector_index
+      velox_faiss_gpu
+      velox_exception
+      FAISS::faiss
+      glog::glog
+    )
+    velox_compile_definitions(velox_vector_index_gpu PUBLIC VELOX_ENABLE_FAISS_GPU)
+  endif()
+
   if(${VELOX_BUILD_TESTING})
     add_subdirectory(tests)
   endif()

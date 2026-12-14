@@ -48,6 +48,7 @@ if(VELOX_ENABLE_FAISS)
     FaissLocalVectorIndex.h
     LocalVectorIndex.h
     FaissThreads.h
+    LocalVectorIndexAccelerator.h
   )
 
   velox_link_libraries(

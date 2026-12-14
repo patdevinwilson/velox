@@ -27,6 +27,7 @@
 #include "velox/common/vectorindex/CodecOptions.h"
 #include "velox/common/vectorindex/Embeddings.h"
 #include "velox/common/vectorindex/LocalVectorIndex.h"
+#include "velox/common/vectorindex/LocalVectorIndexAccelerator.h"
 #include "velox/common/vectorindex/LocalVectorIndexOptions.h"
 #include "velox/common/vectorindex/VectorIndexKind.h"
 #include "velox/common/vectorindex/VectorIndexMetric.h"
@@ -61,9 +62,10 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   static std::shared_ptr<LocalVectorIndexFormat> format();
 
   /// Builds a local index of 'kind' over 'embeddings', with 'ids' giving each
-  /// embedding's id, on the calling thread. Throws a user error for an id of
-  /// kPaddingId. The same input gives the same bytes. The embeddings must be
-  /// normalized for 'metric' (see
+  /// embedding's id, on the calling thread, or on 'accelerator' if it is not
+  /// null and takes the build. Throws a user error for an id of kPaddingId.
+  /// The same input gives the same bytes, unless 'accelerator' builds the
+  /// index. The embeddings must be normalized for 'metric' (see
   /// EmbeddingNormalizer). Passes the index's bytes to 'write' in order, a
   /// chunk at a time, so the caller can place them without an intermediate
   /// copy.
@@ -80,7 +82,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
       const LocalVectorIndexOptions& options,
       const Embeddings& embeddings,
       std::span<const int64_t> ids,
-      folly::FunctionRef<void(std::string_view)> write);
+      folly::FunctionRef<void(std::string_view)> write,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   /// Names of the runtime stats trainCentroids() records on the operator that
   /// calls it, when it runs k-means.
@@ -128,10 +131,13 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   /// 'hnsw.efSearch' for kHnswSq. Throws a user error if 'bytes' is not such
   /// a local index, if an embedding has kPaddingId, or for a setting that does
   /// not apply to its kind. A local index has at least one embedding.
+  /// With 'accelerator', the index also gets the device copy it loads, if any,
+  /// for search() to use.
   FaissLocalVectorIndex(
       std::string_view bytes,
       VectorIndexMetric metric,
-      const LocalVectorIndexOptions& searchOptions);
+      const LocalVectorIndexOptions& searchOptions,
+      const LocalVectorIndexAccelerator* accelerator = nullptr);
 
   ~FaissLocalVectorIndex() override;
 
@@ -141,6 +147,11 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
   static int64_t size(std::string_view bytes);
 
   VectorIndexKind kind() const;
+
+  /// Returns true if search() runs on an accelerator's device copy.
+  bool accelerated() const {
+    return accelerated_ != nullptr;
+  }
 
   int32_t dimension() const override;
 
@@ -155,6 +166,8 @@ class FaissLocalVectorIndex : public LocalVectorIndex {
  private:
   std::unique_ptr<faiss::Index> index_;
   VectorIndexKind kind_;
+  // Refers to 'index_', so it is declared after it to be destroyed first.
+  std::unique_ptr<LocalVectorIndexAccelerator::Index> accelerated_;
 };
 
 } // namespace facebook::velox::common::vectorindex

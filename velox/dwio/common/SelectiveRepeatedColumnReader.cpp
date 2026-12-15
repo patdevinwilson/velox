@@ -24,17 +24,18 @@ namespace facebook::velox::dwio::common {
 namespace {
 
 int sumLengths(
-    const int32_t* lengths,
+    Padded<const int32_t> lengths,
     const uint64_t* nulls,
     int first,
     int last) {
   int sum = 0;
   if (!nulls) {
     for (auto i = first; i < last; ++i) {
-      sum += lengths[i];
+      sum += lengths.get()[i];
     }
   } else if (last - first < 64) {
-    bits::forEachSetBit(nulls, first, last, [&](int i) { sum += lengths[i]; });
+    bits::forEachSetBit(
+        nulls, first, last, [&](int i) { sum += lengths.get()[i]; });
   } else {
     xsimd::batch<int32_t> sums{};
     static_assert(sums.size <= 64);
@@ -44,7 +45,7 @@ int sumLengths(
       for (int j = 0; j < 64 && mask; j += sums.size) {
         if (auto m = (mask >> j) & submask) {
           auto selected = simd::fromBitMask<int32_t>(m);
-          sums += simd::maskLoad(&lengths[i * 64 + j], selected);
+          sums += simd::maskLoad(lengths + (i * 64 + j), selected);
         }
       }
     });
@@ -75,13 +76,6 @@ void prepareResult(
   // makeOffsetsAndSizes.  Child vectors are handled in child column readers.
 }
 
-// Returns true for the integer key types supported by createBigintValues() and
-// makeCopyRanges().
-bool isIntegralType(const TypePtr& type) {
-  return type->isTinyint() || type->isSmallint() || type->isInteger() ||
-      type->isBigint();
-}
-
 } // namespace
 
 void SelectiveRepeatedColumnReader::resetReadState() {
@@ -105,10 +99,11 @@ void SelectiveRepeatedColumnReader::makeNestedRowSet(
   // Reads the lengths, leaves an uninitialized gap for a null
   // map/list. Reading these checks the null mask.
   readLengths(allLengths_, maxRow + 1, nulls);
+  const auto allLengths = paddedData<vector_size_t>(*allLengthsHolder_);
 
   vector_size_t nestedLength;
   if (nestedRowsAllSelected_) {
-    nestedLength = sumLengths(allLengths_, nulls, 0, maxRow + 1);
+    nestedLength = sumLengths(allLengths, nulls, 0, maxRow + 1);
     childTargetReadOffset_ += nestedLength;
     nestedRows_ = RowSet(iota(nestedLength, nestedRowsHolder_), nestedLength);
     return;
@@ -129,7 +124,7 @@ void SelectiveRepeatedColumnReader::makeNestedRowSet(
     const auto row = rows[rowIndex];
     // Add up the lengths of non-null rows skipped since the last
     // non-null.
-    nestedOffset += sumLengths(allLengths_, nulls, currentRow, row);
+    nestedOffset += sumLengths(allLengths, nulls, currentRow, row);
     currentRow = row + 1;
     if (nulls && bits::isBitNull(nulls, row)) {
       continue;
@@ -142,7 +137,7 @@ void SelectiveRepeatedColumnReader::makeNestedRowSet(
     nestedRow += lengthAtRow;
     nestedOffset += allLengths_[row];
   }
-  nestedOffset += sumLengths(allLengths_, nulls, currentRow, maxRow + 1);
+  nestedOffset += sumLengths(allLengths, nulls, currentRow, maxRow + 1);
   childTargetReadOffset_ += nestedOffset;
   nestedRows_ = nestedRowsHolder_;
 }
@@ -154,6 +149,7 @@ void SelectiveRepeatedColumnReader::makeOffsetsAndSizes(
       result.mutableOffsets(rows.size())->asMutable<vector_size_t>();
   auto* rawSizes = result.mutableSizes(rows.size())->asMutable<vector_size_t>();
   auto* nulls = nullsInReadRange_ ? nullsInReadRange_->as<uint64_t>() : nullptr;
+  const auto allLengths = paddedData<vector_size_t>(*allLengthsHolder_);
   numValues_ = rows.size();
   vector_size_t currentOffset = 0;
   if (nestedRowsAllSelected_ && rows.size() == outputRows().size()) {
@@ -183,7 +179,7 @@ void SelectiveRepeatedColumnReader::makeOffsetsAndSizes(
   vector_size_t nestedRowIndex = 0;
   for (int i = 0; i < rows.size(); ++i) {
     const auto row = rows[i];
-    currentOffset += sumLengths(allLengths_, nulls, currentRow, row);
+    currentOffset += sumLengths(allLengths, nulls, currentRow, row);
     currentRow = row + 1;
     nestedRowIndex =
         advanceNestedRows(nestedRows_, nestedRowIndex, currentOffset);
@@ -605,7 +601,8 @@ SelectiveMapAsStructColumnReader::SelectiveMapAsStructColumnReader(
 
   // Filter the key sub-reader to the projected keys so the element reader skips
   // decoding unprojected values (otherwise the whole map is decoded per row).
-  if (isIntegralType(requestedType_->childAt(0)) && !projectedKeys.empty()) {
+  // createBigintValues() and makeCopyRanges() take keys of any integral kind.
+  if (requestedType_->childAt(0)->isIntegralKind() && !projectedKeys.empty()) {
     mapScanSpec_.childByName(ScanSpec::kMapKeysFieldName)
         ->setFilter(
             velox::common::createBigintValues(
@@ -624,8 +621,18 @@ void SelectiveMapAsStructColumnReader::getValues(
   BaseVector::prepareForReuse(*result, rows.size());
   auto* resultRow = result->get()->asChecked<RowVector>();
   setComplexNulls(rows, *result);
+  const auto& resultType = resultRow->type()->asRow();
   for (column_index_t i = 0; i < resultRow->childrenSize(); ++i) {
     auto& child = resultRow->childAt(i);
+    // A field whose scan spec is constant takes that constant instead of the
+    // map's values, as in a struct read.
+    const auto& fieldName = resultType.nameOf(i);
+    const auto* fieldSpec = scanSpec_->childByName(fieldName);
+    if (fieldSpec != nullptr && fieldSpec->isConstant()) {
+      child = BaseVector::wrapInConstant(
+          rows.size(), 0, fieldSpec->constantValue());
+      continue;
+    }
     // prepareForReuse() above reuses or reallocates existing children, but it
     // skips children left as nullptr by prepareResult() in
     // SelectiveStructColumnReaderBase, which only pre-allocates ROW-typed
@@ -634,7 +641,7 @@ void SelectiveMapAsStructColumnReader::getValues(
     // children with copyRanges() rather than recreating them per batch, so it
     // must ensure they exist. Create any missing child here (directly at the
     // final size); resize the rest, which prepareForReuse() shrank to 0.
-    if (!child) [[unlikely]] {
+    if (!child || child->isConstantEncoding()) [[unlikely]] {
       child =
           BaseVector::create(resultRow->type()->childAt(i), rows.size(), pool_);
     } else {
@@ -671,13 +678,18 @@ void SelectiveMapAsStructColumnReader::getValues(
           "Unsupported key type: {}", mapKeys_->type()->toString());
   }
   for (column_index_t i = 0; i < resultRow->childrenSize(); ++i) {
-    resultRow->childAt(i)->copyRanges(mapValues_.get(), copyRanges_[i]);
+    auto& child = resultRow->childAt(i);
+    // Constant fields (see above) don't take the map's values.
+    if (!child->isConstantEncoding()) {
+      child->copyRanges(mapValues_.get(), copyRanges_[i]);
+    }
   }
 }
 
 template <typename T>
 void SelectiveMapAsStructColumnReader::makeCopyRanges(const RowSet& rows) {
   auto* nulls = nullsInReadRange_ ? nullsInReadRange_->as<uint64_t>() : nullptr;
+  const auto allLengths = paddedData<vector_size_t>(*allLengthsHolder_);
   for (vector_size_t i = 0,
                      currentOffset = 0,
                      currentRow = 0,
@@ -689,7 +701,7 @@ void SelectiveMapAsStructColumnReader::makeCopyRanges(const RowSet& rows) {
       anyNulls_ = true;
       continue;
     }
-    currentOffset += sumLengths(allLengths_, nulls, currentRow, row);
+    currentOffset += sumLengths(allLengths, nulls, currentRow, row);
     currentRow = row + 1;
     nestedRowIndex =
         advanceNestedRows(nestedRows_, nestedRowIndex, currentOffset);

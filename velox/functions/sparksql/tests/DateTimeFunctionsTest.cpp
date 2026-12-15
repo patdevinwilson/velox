@@ -15,6 +15,7 @@
  */
 
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/tz/TimeZoneMap.h"
@@ -462,14 +463,21 @@ TEST_F(DateTimeFunctionsTest, unixTimestampAnsiErrors) {
   EXPECT_EQ(0, toUnixTimestampFmt("1970-01-01", "yyyy-MM-dd"));
 
   // Parse failure throws under ANSI, both function names.
-  VELOX_ASSERT_USER_THROW(
-      unixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      toUnixTimestamp("malformed input"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
-      unixTimestampFmt("malformed input", "yyyy-MM-dd"), "Invalid date format");
-  VELOX_ASSERT_USER_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      toUnixTimestamp("malformed input"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
+      unixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
+      "Invalid date format");
+  VELOX_ASSERT_USER_THROW_CODE(
       toUnixTimestampFmt("malformed input", "yyyy-MM-dd"),
+      spark_error_code::kCannotParseTimestamp,
       "Invalid date format");
 
   // Invalid format pattern throws, both function names.
@@ -983,10 +991,15 @@ TEST_F(DateTimeFunctionsTest, nextDayAnsi) {
   EXPECT_EQ(nextDayNonConstant("Mon"), parseDate("2015-07-27"));
 
   // An invalid day of week throws, with a constant or non-constant argument.
-  VELOX_ASSERT_USER_THROW(nextDay("xx"), "Illegal input for day of week: xx");
-  VELOX_ASSERT_USER_THROW(
-      nextDayNonConstant("xx"), "Illegal input for day of week: xx");
-  VELOX_ASSERT_USER_THROW(nextDay(""), "Illegal input for day of week: ");
+  constexpr auto kIllegalDayOfWeek = spark_error_code::kIllegalDayOfWeek;
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay("xx"), kIllegalDayOfWeek, "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDayNonConstant("xx"),
+      kIllegalDayOfWeek,
+      "Illegal input for day of week: xx");
+  VELOX_ASSERT_USER_THROW_CODE(
+      nextDay(""), kIllegalDayOfWeek, "Illegal input for day of week: ");
 
   // A NULL start date returns NULL without an error.
   EXPECT_EQ(
@@ -1193,6 +1206,13 @@ TEST_F(DateTimeFunctionsTest, second) {
   EXPECT_EQ(59, second("2024-01-08 00:59:59.999"));
   EXPECT_EQ(15, second("2015-04-08 13:10:15"));
   EXPECT_EQ(0, second("1969-01-01 13:43:00.001"));
+
+  // America/Los_Angeles used the local mean time offset -07:52:58 until 1883.
+  setQueryTimeZone("America/Los_Angeles");
+
+  EXPECT_EQ(2, second("1800-01-01 07:53:00"));
+  EXPECT_EQ(59, second("2024-01-08 00:59:59.999"));
+  EXPECT_EQ(15, second("2015-04-08 13:10:15"));
 }
 
 TEST_F(DateTimeFunctionsTest, secondTimestampUtc) {
@@ -1211,6 +1231,12 @@ TEST_F(DateTimeFunctionsTest, secondTimestampUtc) {
   EXPECT_EQ(0, secondUtc("2024-01-08 00:23:00.001"));
   EXPECT_EQ(59, secondUtc("2024-01-08 00:59:59.999"));
   EXPECT_EQ(15, secondUtc("2015-04-08 13:10:15"));
+
+  // America/Los_Angeles used the local mean time offset -07:52:58 until 1883,
+  // which would shift seconds for a regular TIMESTAMP.
+  setQueryTimeZone("America/Los_Angeles");
+
+  EXPECT_EQ(0, secondUtc("1800-01-01 07:53:00"));
 }
 
 TEST_F(DateTimeFunctionsTest, fromUnixtime) {
@@ -1313,19 +1339,28 @@ TEST_F(DateTimeFunctionsTest, makeYMInterval) {
     EXPECT_EQ(INTERVAL_YEAR_MONTH()->valueToString(result.value()), "0-0");
   }
 
-  VELOX_ASSERT_THROW(
+  constexpr auto kOverflow =
+      spark_error_code::kIntervalArithmeticOverflowWithoutSuggestion;
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956970, 8),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956970, 8)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(-178956970, -9),
+      kOverflow,
       "Integer overflow in make_ym_interval(-178956970, -9)");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       fromYearAndMonth(178956971, 0),
+      kOverflow,
       "Integer overflow in make_ym_interval(178956971, 0)");
-  VELOX_ASSERT_THROW(
-      fromYear(178956971), "Integer overflow in make_ym_interval(178956971)");
-  VELOX_ASSERT_THROW(
-      fromYear(-178956971), "Integer overflow in make_ym_interval(-178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(178956971)");
+  VELOX_ASSERT_USER_THROW_CODE(
+      fromYear(-178956971),
+      kOverflow,
+      "Integer overflow in make_ym_interval(-178956971)");
 }
 
 TEST_F(DateTimeFunctionsTest, yearOfWeek) {
@@ -2211,6 +2246,20 @@ TEST_F(DateTimeFunctionsTest, timestampadd) {
           std::numeric_limits<int32_t>::min(),
           parseTimestamp("1800-01-01 00:00:00")),
       "Year is out of range after arithmetic");
+}
+
+TEST_F(DateTimeFunctionsTest, nonConstantUnit) {
+  const auto data = makeRowVector({
+      makeFlatVector<std::string>({"day"}),
+      makeFlatVector<int32_t>({1}),
+      makeFlatVector<Timestamp>({Timestamp(0, 0)}),
+  });
+  VELOX_ASSERT_USER_THROW(
+      evaluate("timestampadd(c0, c1, c2)", data),
+      "Argument must be constant: timestampadd, position 1");
+  VELOX_ASSERT_USER_THROW(
+      evaluate("timestampdiff(c0, c2, c2)", data),
+      "Argument must be constant: timestampdiff, position 1");
 }
 
 TEST_F(DateTimeFunctionsTest, timestampAddTimestampUtc) {

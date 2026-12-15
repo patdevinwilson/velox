@@ -92,18 +92,14 @@ class DefaultOutputBufferManagerTest : public testing::Test {
       PartitionedOutputNode::Kind kind,
       int numDestinations,
       int numDrivers,
-      int maxOutputBufferSize = 0) {
+      std::unordered_map<std::string, std::string> configSettings = {},
+      const std::string& transportOptions = "") {
     bufferManager_->removeTask(taskId);
 
     auto planFragment = exec::test::PlanBuilder()
                             .values({std::dynamic_pointer_cast<RowVector>(
                                 BatchMaker::createBatch(rowType, 100, *pool_))})
                             .planFragment();
-    std::unordered_map<std::string, std::string> configSettings;
-    if (maxOutputBufferSize != 0) {
-      configSettings[core::QueryConfig::kMaxPartitionedOutputBufferSize] =
-          std::to_string(maxOutputBufferSize);
-    }
     auto queryCtx = core::QueryCtx::create(
         executor_.get(), core::QueryConfig(std::move(configSettings)));
 
@@ -115,8 +111,26 @@ class DefaultOutputBufferManagerTest : public testing::Test {
         Task::ExecutionMode::kParallel,
         exec::Consumer{});
 
-    bufferManager_->initializeTask(task, kind, numDestinations, numDrivers);
+    bufferManager_->initializeTask(
+        task, kind, numDestinations, numDrivers, transportOptions);
     return task;
+  }
+
+  // Returns the transport options of a broadcast or arbitrary output that
+  // 'numReaders' tasks read.
+  std::string readerOptions(
+      PartitionedOutputNode::Kind kind,
+      int32_t numReaders) {
+    exec::test::PlanBuilder builder;
+    builder.values({std::dynamic_pointer_cast<RowVector>(
+        BatchMaker::createBatch(rowType_, 1, *pool_))});
+    if (kind == PartitionedOutputNode::Kind::kBroadcast) {
+      builder.partitionedOutputBroadcast();
+    } else {
+      builder.partitionedOutputArbitrary();
+    }
+    return DefaultOutputBufferManager::transportOptions(
+        *builder.planNode()->as<PartitionedOutputNode>(), numReaders);
   }
 
   std::unique_ptr<SerializedPageBase> makeSerializedPage(
@@ -924,6 +938,77 @@ TEST_P(DefaultOutputBufferManagerSerdeTest, basicBroadcast) {
   EXPECT_TRUE(task->isFinished());
 }
 
+// A broadcast whose readers are all known before it runs takes their number
+// from its transport options, finishes once they drain it, and takes no more.
+TEST_P(DefaultOutputBufferManagerSerdeTest, broadcastWithKnownReaders) {
+  const std::string taskId = "t0";
+  auto task = initializeTask(
+      taskId,
+      rowType_,
+      PartitionedOutputNode::Kind::kBroadcast,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      {},
+      readerOptions(PartitionedOutputNode::Kind::kBroadcast, 2));
+
+  enqueue(taskId, rowType_, 100);
+  noMoreData(taskId);
+  for (int destination = 0; destination < 2; ++destination) {
+    fetchOneAndAck(taskId, destination, 0);
+    fetchEndMarker(taskId, destination, 1);
+  }
+  EXPECT_TRUE(bufferManager_->isFinished(taskId));
+  VELOX_ASSERT_THROW(bufferManager_->updateOutputBuffers(taskId, 3, false), "");
+  bufferManager_->removeTask(taskId);
+}
+
+// An arbitrary output whose readers are all known before it runs takes their
+// number from its transport options, and takes no more.
+TEST_P(DefaultOutputBufferManagerSerdeTest, arbitraryWithKnownReaders) {
+  const std::string taskId = "t0";
+  auto task = initializeTask(
+      taskId,
+      rowType_,
+      PartitionedOutputNode::Kind::kArbitrary,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      {},
+      readerOptions(PartitionedOutputNode::Kind::kArbitrary, 2));
+
+  enqueue(taskId, rowType_, 100);
+  fetchOneAndAck(taskId, 1, 0);
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 0, 0);
+  fetchEndMarker(taskId, 1, 1);
+  EXPECT_TRUE(bufferManager_->isFinished(taskId));
+  VELOX_ASSERT_THROW(bufferManager_->updateOutputBuffers(taskId, 3, false), "");
+  bufferManager_->removeTask(taskId);
+}
+
+// A partitioned output takes its number of destinations from the plan.
+TEST_F(DefaultOutputBufferManagerTest, partitionedOutputRejectsReaders) {
+  const auto rowType = ROW({"c0"}, {BIGINT()});
+  const auto plan = exec::test::PlanBuilder()
+                        .values({std::dynamic_pointer_cast<RowVector>(
+                            BatchMaker::createBatch(rowType, 1, *pool_))})
+                        .partitionedOutput({"c0"}, 2)
+                        .planNode();
+  EXPECT_EQ(
+      DefaultOutputBufferManager::transportOptions(
+          *plan->as<PartitionedOutputNode>(), /*numReaders=*/2),
+      "");
+  VELOX_ASSERT_USER_THROW(
+      initializeTask(
+          "t0",
+          rowType,
+          PartitionedOutputNode::Kind::kPartitioned,
+          2,
+          1,
+          {},
+          R"({"numDestinations": 2})"),
+      "A partitioned output takes its number of destinations from the plan");
+}
+
 TEST_P(DefaultOutputBufferManagerSerdeTest, basicArbitrary) {
   const vector_size_t size = 100;
   int numDestinations = 5;
@@ -1318,6 +1403,32 @@ TEST_P(AllDefaultOutputBufferManagerTest, outputBufferUtilization) {
   verifyOutputBuffer(task, OutputBufferStatus::kFinished);
 }
 
+// A producer blocked on a full output buffer resumes once its pages are
+// acknowledged, also when the buffer holds a single byte.
+TEST_P(AllDefaultOutputBufferManagerTest, tinyBuffer) {
+  const std::string taskId = "t0";
+  initializeTask(
+      taskId,
+      rowType_,
+      outputKind_,
+      1,
+      1,
+      {{core::QueryConfig::kMaxOutputBufferSize, "1"}});
+  if (outputKind_ == PartitionedOutputNode::Kind::kBroadcast) {
+    bufferManager_->updateOutputBuffers(taskId, 0, true);
+  }
+
+  ContinueFuture future;
+  ASSERT_TRUE(bufferManager_->enqueue(
+      taskId, 0, makeSerializedPage(rowType_, 10), &future));
+  fetchOneAndAck(taskId, 0, 0);
+  ASSERT_TRUE(future.isReady());
+
+  noMoreData(taskId);
+  deleteResults(taskId, 0);
+  bufferManager_->removeTask(taskId);
+}
+
 TEST_P(AllDefaultOutputBufferManagerTest, outputBufferStats) {
   const vector_size_t vectorSize = 100;
   const std::string taskId = std::to_string(folly::Random::rand32());
@@ -1627,13 +1738,13 @@ TEST_P(AllDefaultOutputBufferManagerTest, multiFetchers) {
     const std::string taskId = "t0";
     int numPartitions = 10;
     int extendedNumPartitions = numPartitions / 2;
+    std::unordered_map<std::string, std::string> configSettings;
+    if (outputKind_ == PartitionedOutputNode::Kind::kBroadcast) {
+      configSettings[core::QueryConfig::kMaxPartitionedOutputBufferSize] =
+          std::to_string(256 << 20);
+    }
     initializeTask(
-        taskId,
-        rowType_,
-        outputKind_,
-        numPartitions,
-        1,
-        outputKind_ == PartitionedOutputNode::Kind::kBroadcast ? 256 << 20 : 0);
+        taskId, rowType_, outputKind_, numPartitions, 1, configSettings);
 
     std::vector<std::thread> threads;
     std::vector<int64_t> fetchedPages(numPartitions + extendedNumPartitions, 0);

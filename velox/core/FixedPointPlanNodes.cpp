@@ -35,9 +35,8 @@ const PlanNode* primaryLeaf(const PlanNode* node) {
   return node;
 }
 
-// Returns true if 'node' or any of its sources requires splits (e.g. a
-// TableScan or an Exchange) -- i.e. the coordinator must assign it source
-// splits.
+// Returns true if 'node' or any of its sources reads splits, such as a
+// TableScan or an Exchange.
 bool containsSplitSource(const PlanNodePtr& node) {
   if (node == nullptr) {
     return false;
@@ -98,13 +97,6 @@ const DeclT* findDeclaration(
     }
   }
   return nullptr;
-}
-
-// Returns the number of payload (dependent) columns of a hash-table entry: the
-// columns after the leading key columns.
-int32_t numPayloadColumns(const HashTableStateDeclaration& declaration) {
-  return static_cast<int32_t>(declaration.schema()->size()) -
-      static_cast<int32_t>(declaration.keyColumns().size());
 }
 
 // Joins the state declarations' toString() outputs with ", " for plan printing.
@@ -259,8 +251,7 @@ void FixedPointNode::addDetails(std::stringstream& stream) const {
 namespace {
 
 // The width a nested FixedPointNode shuffles across, or 1 when 'node' nests
-// none.  Split requirements are a separate question, answered by
-// containsSplitSource.
+// none.
 int32_t nestedWorkers(const PlanNodePtr& node) {
   if (node == nullptr) {
     return 1;
@@ -291,24 +282,15 @@ bool nestedReadsPeers(const PlanNodePtr& node) {
   return false;
 }
 
-// Whether 'plan' makes the fixed point need coordinator-assigned peer splits:
-// it shuffles, which takes more than one stage, or any of its plans contains a
-// node that consumes splits.  Without this a shuffling fixed point would report
-// requiresSplits()==false and deadlock waiting for peers that were never named.
-bool stagesRequireSplits(const MultiStagePlan& plan) {
-  if (plan.stages().size() > 1) {
-    return true;
-  }
-  // containsSplitSource reports any node needing coordinator-assigned splits:
-  // a TableScan anywhere, including a join build side, and a nested
-  // FixedPointNode -- whose requiresSplits() it reaches, and which gets its
-  // peers only from the enclosing loop.
-  for (const auto& stage : plan.stages()) {
-    if (containsSplitSource(stage.plan)) {
-      return true;
-    }
-  }
-  return false;
+// Whether 'plan' makes the fixed point read its peers: it shuffles, which takes
+// more than one stage, or a stage hosts a fixed point that reads its peers,
+// which runs on this loop's workers.
+bool stagesReadPeers(const MultiStagePlan& plan) {
+  return plan.stages().size() > 1 ||
+      std::any_of(
+             plan.stages().begin(), plan.stages().end(), [](const auto& stage) {
+               return nestedReadsPeers(stage.plan);
+             });
 }
 
 // Whether 'stage' runs on every worker of a fixed point that runs as
@@ -365,13 +347,53 @@ int32_t FixedPointNode::numWorkers() const {
   if (convergenceConfig_.plan.has_value()) {
     workers = std::max(workers, widestStage(*convergenceConfig_.plan));
   }
-  // An initial plan can host a nested loop too, and requiresSplits() already
-  // counts it; leaving it out here would ask the coordinator for peers whose
-  // width nothing validated.
+  // A loop nested in an initial plan runs on this loop's workers, so its width
+  // counts too.
   for (const auto& declaration : stateDeclarations_) {
     workers = std::max(workers, nestedWorkers(declaration->initialPlan()));
   }
   return workers;
+}
+
+int32_t FixedPointNode::numWorkersAt(
+    const std::vector<PlanNodeId>& nesting,
+    int32_t numWorkers) const {
+  // Finds 'id' in a stage of 'plan', and narrows 'numWorkers' to the stage's.
+  auto findInStages = [&](const MultiStagePlan& plan,
+                          const PlanNodeId& id) -> const PlanNode* {
+    for (const auto& stage : plan.stages()) {
+      if (const auto* found = PlanNode::findNodeById(stage.plan.get(), id)) {
+        numWorkers = stage.numTasks(numWorkers);
+        return found;
+      }
+    }
+    return nullptr;
+  };
+  const FixedPointNode* loop = this;
+  for (const auto& id : nesting) {
+    const PlanNode* nested{nullptr};
+    for (const auto& declaration : loop->stateDeclarations()) {
+      if (declaration->initialPlan() != nullptr) {
+        nested = PlanNode::findNodeById(declaration->initialPlan().get(), id);
+        if (nested != nullptr) {
+          break;
+        }
+      }
+    }
+    if (nested == nullptr) {
+      nested = findInStages(loop->body(), id);
+    }
+    if (nested == nullptr && loop->convergenceConfig().plan.has_value()) {
+      nested = findInStages(*loop->convergenceConfig().plan, id);
+    }
+    VELOX_USER_CHECK(
+        nested != nullptr && nested->is<FixedPointNode>(),
+        "No fixed point {} nested in {}",
+        id,
+        loop->id());
+    loop = nested->as<FixedPointNode>();
+  }
+  return numWorkers;
 }
 
 void FixedPointNode::accept(
@@ -410,6 +432,38 @@ std::vector<PlanNodePtr> FixedPointNode::nestedPlans() const {
   return result;
 }
 
+std::vector<PlanNode::LabeledNestedPlan> FixedPointNode::labeledNestedPlans()
+    const {
+  std::vector<LabeledNestedPlan> labeled;
+  auto addStageLabels = [&](const MultiStagePlan& plan, std::string_view name) {
+    for (const auto& stage : plan.stages()) {
+      if (plan.stages().size() == 1) {
+        labeled.push_back({std::string(name), stage.plan});
+      } else {
+        labeled.push_back(
+            {fmt::format(
+                 "{} stage {}{}",
+                 name,
+                 stage.id,
+                 stage.id == plan.root().id ? ", root" : ""),
+             stage.plan});
+      }
+    }
+  };
+  for (const auto& declaration : stateDeclarations_) {
+    if (declaration->initialPlan() != nullptr) {
+      labeled.push_back(
+          {fmt::format("Initial plan of \"{}\"", declaration->name()),
+           declaration->initialPlan()});
+    }
+  }
+  addStageLabels(body_, "Body");
+  if (convergenceConfig_.plan.has_value()) {
+    addStageLabels(*convergenceConfig_.plan, "Convergence");
+  }
+  return labeled;
+}
+
 bool FixedPointNode::requiresSingleWorker() const {
   if (body_.root().type == StageType::kSingle) {
     return true;
@@ -440,9 +494,9 @@ bool FixedPointNode::readsPeers() const {
   // convergence that reduces across workers needs peers just as a shuffling
   // body does.  A loop nested in an initial plan runs on this loop's workers
   // too.
-  if (stagesRequireSplits(body_) ||
+  if (stagesReadPeers(body_) ||
       (convergenceConfig_.plan.has_value() &&
-       stagesRequireSplits(*convergenceConfig_.plan))) {
+       stagesReadPeers(*convergenceConfig_.plan))) {
     return true;
   }
   for (const auto& declaration : stateDeclarations_) {
@@ -454,9 +508,6 @@ bool FixedPointNode::readsPeers() const {
 }
 
 bool FixedPointNode::requiresSplits() const {
-  if (readsPeers()) {
-    return true;
-  }
   for (const auto& declaration : stateDeclarations_) {
     if (containsSplitSource(declaration->initialPlan())) {
       return true;
@@ -472,8 +523,9 @@ namespace {
 //   stage that names it.
 // - An index lookup reads splits for its lookup side only if the connector
 //   asks for them.
-// - A nested FixedPointNode gets its peers from this loop, but nothing feeds
-//   its initial plans.  It validates its own per-iteration plans.
+// - A nested FixedPointNode reads splits through its initial plans, so the
+//   search covers those; the nested node validates its own per-iteration
+//   plans.
 const PlanNode* findSplitSource(const PlanNode* node) {
   if (node->is<ExchangeNode>()) {
     return nullptr;
@@ -759,11 +811,8 @@ void FixedPointNode::resolveAndValidateStateReferences() const {
           "FixedPointNode: StateSource references no declared vector state "
           "entry: {}",
           source->stateName());
-      VELOX_USER_CHECK(
-          source->outputType()->equivalent(*entry->schema()),
-          "FixedPointNode: StateSource output type must match the state entry "
-          "schema for entry: {}",
-          source->stateName());
+      // Called for its checks of the state columns; the channels are unused.
+      source->stateChannels(*entry->schema());
     }
 
     std::vector<const StateHashJoinNode*> joins;
@@ -783,17 +832,7 @@ void FixedPointNode::resolveAndValidateStateReferences() const {
           "table key count for entry: {}",
           join->stateName());
 
-      // The output is the probe input columns followed by the table's payload
-      // (dependent) columns -- the columns after the leading key columns.
       const auto& probeType = join->sources().front()->outputType();
-      const auto numProbe = static_cast<int32_t>(probeType->size());
-      const auto numPayload = numPayloadColumns(*entry);
-      VELOX_USER_CHECK_EQ(
-          static_cast<int32_t>(join->outputType()->size()),
-          numProbe + numPayload,
-          "FixedPointNode: StateHashJoin output arity must equal probe columns "
-          "plus hash table payload columns for entry: {}",
-          join->stateName());
       const auto& entrySchema = entry->schema();
       const auto numKeys = static_cast<int32_t>(entry->keyColumns().size());
       // Probe key i names the probe column matched against build key i, which
@@ -813,25 +852,7 @@ void FixedPointNode::resolveAndValidateStateReferences() const {
             "table build key type: {}",
             probeKey);
       }
-      for (int32_t channel = 0; channel < numProbe; ++channel) {
-        VELOX_USER_CHECK(
-            join->outputType()->childAt(channel)->equivalent(
-                *probeType->childAt(channel)),
-            "FixedPointNode: StateHashJoin output probe column type mismatch at "
-            "channel {} for entry: {}",
-            channel,
-            join->stateName());
-      }
-      for (int32_t channel = 0; channel < numPayload; ++channel) {
-        VELOX_USER_CHECK(
-            join->outputType()
-                ->childAt(numProbe + channel)
-                ->equivalent(*entrySchema->childAt(numKeys + channel)),
-            "FixedPointNode: StateHashJoin output payload column type mismatch "
-            "at channel {} for entry: {}",
-            numProbe + channel,
-            join->stateName());
-      }
+      join->outputProjections(*entrySchema, numKeys);
     }
   }
 
@@ -1190,10 +1211,86 @@ PlanNodePtr FixedPointNode::create(const folly::dynamic& obj, void* context) {
       obj.getDefault("outputOnWorkerZero", false).asBool());
 }
 
+StateSourceNode::StateSourceNode(
+    PlanNodeId id,
+    std::string stateName,
+    std::vector<std::string> stateColumns,
+    bool delta,
+    RowTypePtr outputType)
+    : PlanNode{std::move(id)},
+      stateName_{std::move(stateName)},
+      outputType_{std::move(outputType)},
+      stateColumns_{std::move(stateColumns)},
+      delta_{delta} {
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType_, "StateSource output type must not be null: {}", stateName_);
+  VELOX_USER_CHECK_EQ(
+      stateColumns_.size(),
+      outputType_->size(),
+      "StateSource must name one state column per output column: {}",
+      stateName_);
+}
+
+std::vector<column_index_t> StateSourceNode::stateChannels(
+    const RowType& schema) const {
+  std::vector<column_index_t> channels;
+  channels.reserve(stateColumns_.size());
+  for (column_index_t i = 0; i < stateColumns_.size(); ++i) {
+    const auto& name = stateColumns_[i];
+    const auto channel = schema.getChildIdxIfExists(name);
+    VELOX_USER_CHECK(
+        channel.has_value(),
+        "StateSource reads a column its state entry lacks: {}.{}",
+        stateName_,
+        name);
+    VELOX_USER_CHECK(
+        outputType_->childAt(i)->equivalent(*schema.childAt(*channel)),
+        "StateSource output column type must match its state column: {}.{}, "
+        "{} vs. {}",
+        stateName_,
+        name,
+        outputType_->childAt(i)->toString(),
+        schema.childAt(*channel)->toString());
+    channels.push_back(*channel);
+  }
+  return channels;
+}
+
+namespace {
+
+// Renders each of 'columns' as its name, or as "column AS output" when the
+// output column at its position in 'outputType' has another name.
+std::vector<std::string> renamedColumns(
+    const std::vector<std::string>& columns,
+    const RowType& outputType) {
+  std::vector<std::string> renamed;
+  renamed.reserve(columns.size());
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& outputName = outputType.nameOf(i);
+    renamed.push_back(
+        columns[i] == outputName
+            ? outputName
+            : fmt::format("{} AS {}", columns[i], outputName));
+  }
+  return renamed;
+}
+
+} // namespace
+
+void StateSourceNode::addDetails(std::stringstream& stream) const {
+  stream << "state: " << stateName_ << (delta_ ? ", delta" : ", full");
+  if (stateColumns_ != outputType_->names()) {
+    stream << ", columns: ["
+           << folly::join(", ", renamedColumns(stateColumns_, *outputType_))
+           << "]";
+  }
+}
+
 folly::dynamic StateSourceNode::serialize() const {
   auto obj = PlanNode::serialize();
   obj["stateName"] = stateName_;
   obj["outputType"] = outputType_->serialize();
+  obj["stateColumns"] = ISerializable::serialize(stateColumns_);
   obj["delta"] = delta_;
   return obj;
 }
@@ -1205,8 +1302,9 @@ PlanNodePtr StateSourceNode::create(
   return std::make_shared<StateSourceNode>(
       obj["id"].asString(),
       obj["stateName"].asString(),
-      ISerializable::deserialize<RowType>(obj["outputType"]),
-      obj["delta"].asBool());
+      ISerializable::deserialize<std::vector<std::string>>(obj["stateColumns"]),
+      obj["delta"].asBool(),
+      ISerializable::deserialize<RowType>(obj["outputType"]));
 }
 
 StateHashJoinNode::StateHashJoinNode(
@@ -1224,6 +1322,51 @@ StateHashJoinNode::StateHashJoinNode(
       sources_[0], "StateHashJoin requires a non-null probe source");
   VELOX_USER_CHECK(
       !probeKeys_.empty(), "StateHashJoin requires at least one probe key");
+}
+
+std::pair<std::vector<IdentityProjection>, std::vector<IdentityProjection>>
+StateHashJoinNode::outputProjections(const RowType& tableSchema, size_t numKeys)
+    const {
+  const auto& probeType = sources_[0]->outputType();
+  std::vector<IdentityProjection> probeProjections;
+  std::vector<IdentityProjection> tableProjections;
+  for (column_index_t channel = 0; channel < outputType_->size(); ++channel) {
+    const auto& name = outputType_->nameOf(channel);
+    const auto probeChannel = probeType->getChildIdxIfExists(name);
+    std::optional<column_index_t> payloadColumn;
+    for (auto column = numKeys; column < tableSchema.size(); ++column) {
+      if (tableSchema.nameOf(column) == name) {
+        VELOX_USER_CHECK(
+            !payloadColumn.has_value(),
+            "StateHashJoin table has two payload columns of the same name: {}",
+            name);
+        payloadColumn = column;
+      }
+    }
+    VELOX_USER_CHECK(
+        probeChannel.has_value() || payloadColumn.has_value(),
+        "StateHashJoin output column must be a probe input column or a hash "
+        "table payload column: {}",
+        name);
+    VELOX_USER_CHECK(
+        !probeChannel.has_value() || !payloadColumn.has_value(),
+        "StateHashJoin output column is both a probe input column and a hash "
+        "table payload column: {}",
+        name);
+    const auto& sourceType = probeChannel.has_value()
+        ? probeType->childAt(*probeChannel)
+        : tableSchema.childAt(*payloadColumn);
+    VELOX_USER_CHECK(
+        outputType_->childAt(channel)->equivalent(*sourceType),
+        "StateHashJoin output column type must match its source column: {}",
+        name);
+    if (probeChannel.has_value()) {
+      probeProjections.emplace_back(*probeChannel, channel);
+    } else {
+      tableProjections.emplace_back(*payloadColumn, channel);
+    }
+  }
+  return {std::move(probeProjections), std::move(tableProjections)};
 }
 
 folly::dynamic StateHashJoinNode::serialize() const {

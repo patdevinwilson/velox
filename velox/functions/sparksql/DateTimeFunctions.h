@@ -20,7 +20,7 @@
 
 #include "velox/functions/lib/DateTimeFormatter.h"
 #include "velox/functions/lib/TimeUtils.h"
-#include "velox/functions/sparksql/AnsiMode.h"
+#include "velox/functions/sparksql/SparkErrors.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/TimestampUtils.h"
 #include "velox/type/TimestampConversion.h"
@@ -172,7 +172,10 @@ struct UnixTimestampParseFunction {
       const arg_type<Varchar>& input) {
     auto dateTimeResult = format_->parse(std::string_view(input));
     if (dateTimeResult.hasError()) {
-      ansiUserFail(ansiEnabled_, "{}", dateTimeResult.error().message());
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -257,7 +260,10 @@ struct UnixTimestampParseWithFormatFunction
     auto dateTimeResult =
         this->format_->parse(std::string_view(input.data(), input.size()));
     if (dateTimeResult.hasError()) {
-      ansiUserFail(this->ansiEnabled_, "{}", dateTimeResult.error().message());
+      if (this->ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kCannotParseTimestamp, "{}", dateTimeResult.error().message());
+      }
       return false;
     }
     toGMTWithGapCorrection(
@@ -870,15 +876,19 @@ struct NextDayFunction {
     // An invalid day of week returns NULL, or throws when ANSI mode is
     // enabled.
     if (invalidFormat_) {
-      ansiUserFail(
-          ansiEnabled_, "Illegal input for day of week: {}", dayOfWeek);
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kIllegalDayOfWeek, "Illegal input for day of week: {}", dayOfWeek);
+      }
       return false;
     }
     auto weekDay = weekDay_.has_value() ? weekDay_.value()
                                         : getDayOfWeekFromString(dayOfWeek);
     if (!weekDay.has_value()) {
-      ansiUserFail(
-          ansiEnabled_, "Illegal input for day of week: {}", dayOfWeek);
+      if (ansiEnabled_) {
+        SPARK_USER_FAIL(
+            kIllegalDayOfWeek, "Illegal input for day of week: {}", dayOfWeek);
+      }
       return false;
     }
     auto nextDay = getNextDate(startDate, weekDay.value());
@@ -960,13 +970,26 @@ struct MinuteFunction : public InitSessionTimezone<T> {
 };
 
 template <typename T, typename TTimestamp>
-struct SecondFunction {
+struct SecondFunction : public InitSessionTimezone<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  FOLLY_ALWAYS_INLINE void initialize(
+      const std::vector<TypePtr>& inputTypes,
+      const core::QueryConfig& config,
+      const arg_type<TTimestamp>* timestamp) {
+    if constexpr (std::is_same_v<TTimestamp, TimestampUtc>) {
+      // TIMESTAMP UTC represents a timestamp in UTC, not subject to session
+      // timezone adjustment.
+      this->timeZone_ = nullptr;
+    } else {
+      InitSessionTimezone<T>::initialize(inputTypes, config, timestamp);
+    }
+  }
 
   FOLLY_ALWAYS_INLINE void call(
       int32_t& result,
       const arg_type<TTimestamp>& timestamp) {
-    result = getDateTime(timestamp, nullptr).tm_sec;
+    result = getDateTime(timestamp, this->timeZone_).tm_sec;
   }
 };
 
@@ -981,10 +1004,12 @@ struct MakeYMIntervalFunction {
   FOLLY_ALWAYS_INLINE void call(
       out_type<IntervalYearMonth>& result,
       const int32_t year) {
-    VELOX_USER_CHECK(
-        !__builtin_mul_overflow(year, kMonthInYear, &result),
-        "Integer overflow in make_ym_interval({})",
-        year);
+    if (__builtin_mul_overflow(year, kMonthInYear, &result)) {
+      SPARK_USER_FAIL(
+          kIntervalArithmeticOverflowWithoutSuggestion,
+          "Integer overflow in make_ym_interval({})",
+          year);
+    }
   }
 
   FOLLY_ALWAYS_INLINE void call(
@@ -992,12 +1017,13 @@ struct MakeYMIntervalFunction {
       const int32_t year,
       const int32_t month) {
     auto totalMonths = (int64_t)year * kMonthInYear + month;
-    VELOX_USER_CHECK_EQ(
-        totalMonths,
-        (int32_t)totalMonths,
-        "Integer overflow in make_ym_interval({}, {})",
-        year,
-        month);
+    if (totalMonths != (int32_t)totalMonths) {
+      SPARK_USER_FAIL(
+          kIntervalArithmeticOverflowWithoutSuggestion,
+          "Integer overflow in make_ym_interval({}, {})",
+          year,
+          month);
+    }
     result = totalMonths;
   }
 };
@@ -1118,7 +1144,6 @@ struct TimestampDiffFunction {
       const arg_type<Varchar>* unitString,
       const arg_type<Timestamp>* /*timestamp1*/,
       const arg_type<Timestamp>* /*timestamp2*/) {
-    VELOX_USER_CHECK_NOT_NULL(unitString);
     unit_ = fromDateTimeUnitString(
         *unitString, /*throwIfInvalid=*/true, /*allowMicro=*/true);
     sessionTimeZone_ = getTimeZoneFromConfig(config);
@@ -1154,7 +1179,6 @@ struct TimestampAddFunction {
       const arg_type<Varchar>* unitString,
       const TInput* /*value*/,
       const arg_type<TTimestamp>* /*timestamp*/) {
-    VELOX_USER_CHECK_NOT_NULL(unitString);
     std::string unitStr(*unitString);
     folly::toLowerAscii(unitStr);
     if (unitStr == "dayofyear") {

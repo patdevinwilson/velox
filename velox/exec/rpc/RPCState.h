@@ -24,6 +24,7 @@
 #include <optional>
 #include <vector>
 
+#include <folly/ExceptionWrapper.h>
 #include <folly/container/F14Map.h>
 #include <folly/futures/Future.h>
 
@@ -194,6 +195,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     bool sharedOverloadHandled{false};
     /// Identifies the limiter epoch under which this batch was admitted.
     std::optional<uint64_t> admissionEpoch;
+    /// Preserves a classified fatal BATCH flush failure until driver output.
+    folly::exception_wrapper fatalError{};
   };
 
   /// A batch of rows waiting for RPC response.
@@ -237,6 +240,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
     /// Round-trip latency (nanos) from dispatch to completion, used as the
     /// gradient congestion signal on success.
     int64_t rttNs{0};
+    /// Carries the original fatal BATCH flush exception and its error kind.
+    folly::exception_wrapper fatalError{};
   };
 
   /// Snapshot of all operator-visible state, captured under a single lock
@@ -369,18 +374,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
 
   /// Drop every retained input vector, regardless of activeRowCount.
   ///
-  /// Called from RPCOperator::close() and ~RPCOperator(). In-flight RPC
-  /// callbacks hold a shared_ptr to this object, so it can outlive the
-  /// operator, the Task and the query's memory pools. The input vectors were
-  /// allocated from upstream operators' pools, so holding them past teardown
-  /// leaves a non-zero reservation on those pools; the arbitrator's
-  /// pool->reservedBytes() == 0 check then throws from ~MemoryPoolImpl() and
-  /// terminates the worker. If instead the last callback lands after the pools
-  /// are gone, ~RPCState() frees into freed memory.
-  ///
   /// Safe to call while RPCs are outstanding: completion callbacks only
-  /// deposit RPCResponse values and never read flatColumns, which is read
-  /// solely by the driver thread when building output.
+  /// deposit responses and never read the retained input vectors.
   void releaseAllInputBatches();
 
   /// Stops accepting completions and releases all retained resources.
@@ -399,8 +394,7 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   /// into readyRows_ and notifies waiting drivers. The callback runs on
   /// the RPC client's executor thread, acquiring mutex_ internally.
   ///
-  /// @param selfPtr Shared pointer to this RPCState, captured by the callback
-  ///        to prevent premature destruction.
+  /// @param selfPtr Keeps this RPCState alive while registering the callbacks.
   /// @param rowId Globally unique row ID for correlation.
   /// @param location Row's location in the stored input batch.
   /// @param future The SemiFuture from client->call().
@@ -473,7 +467,7 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   /// The callback runs on the RPC client's executor thread, acquiring
   /// mutex_ internally.
   ///
-  /// @param selfPtr Shared pointer to this RPCState (prevent destruction).
+  /// @param selfPtr Keeps this RPCState alive while registering the callbacks.
   /// @param future The normalized SemiFuture produced from
   ///        AsyncRPCFunction::flushBatch().
   /// @param rowLocations Locations mapping each request to its input batch
@@ -487,6 +481,10 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
       std::vector<RowLocation> rowLocations,
       int64_t admissionUnits,
       std::shared_ptr<RPCRateLimiter::AdmissionLease> admissionLease = nullptr);
+
+  /// Reports a fatal BATCH completion so dispatch stops before its claim.
+  /// Remains true for this state's lifetime. Thread-safe.
+  bool hasFatalBatchFailure() const;
 
   /// Atomically try to poll a ready batch, check finish, or wait. Thread-safe.
   /// Called from the driver thread in isBlocked().
@@ -622,13 +620,19 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // Completes retry rows whose budget ran out with their last rejection.
   void failExpiredRetries(std::vector<RetryRow> expired);
 
-  // Moves a completed row into readyRows_ and notifies waiters. Called from
-  // the RPC completion callback, which runs on an executor thread.
-  void completeRow(
+  // Records the row completion and notifies waiters. Returns false if the
+  // state closed before the completion could be recorded.
+  bool completeRow(
       int64_t rowId,
       RowLocation location,
       RPCResponse response,
       int64_t rttNs);
+
+  // Records the batch completion time and notifies waiters. Returns false if
+  // the state closed before the completion could be recorded.
+  bool signalBatchCompletion(
+      std::atomic<int64_t>& completionTimeNs,
+      int64_t completedAtNs);
 
   // Extract the pending waiter promises and clear the queue, returning them
   // so the caller can fulfill them AFTER releasing mutex_. Must be called with
@@ -691,6 +695,8 @@ class RPCState : public std::enable_shared_from_this<RPCState> {
   // BATCH state
   int64_t nextBatchId_{0};
   std::deque<PendingBatch> pendingBatches_;
+  // Stops further dispatch before a fatal batch is claimed by the driver.
+  bool fatalBatchFailure_{false};
 
   // Common
   bool noMoreInput_{false};

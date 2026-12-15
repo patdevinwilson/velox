@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 
+#include <folly/ScopeGuard.h>
+
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/expression/SimpleFunctionRegistry.h"
+#include "velox/functions/Macros.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 #include <velox/vector/SimpleVector.h>
@@ -413,6 +418,37 @@ TEST_F(ComparisonsTest, equalto) {
       makeNullableFlatVector<bool>({std::nullopt}));
 }
 
+// Compares two BIGINTs. Registered as 'eq' for 'case'.
+template <typename T>
+struct BigintEqFunction {
+  VELOX_DEFINE_FUNCTION_TYPES(T);
+
+  void call(bool& result, const int64_t& left, const int64_t& right) {
+    result = left == right;
+  }
+};
+
+TEST_F(ComparisonsTest, caseSignatures) {
+  // Spark registers equalto, not the 'eq' function 'case' compares values with.
+  {
+    const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
+    ASSERT_TRUE(signatures.empty());
+    EXPECT_FALSE(complete);
+  }
+
+  // With an 'eq' for BIGINT only, 'case' compares BIGINTs only.
+  registerFunction<BigintEqFunction, bool, int64_t, int64_t>({"eq"});
+  const auto removeEq = folly::makeGuard(
+      [] { exec::mutableSimpleFunctions().removeFunction("eq"); });
+  {
+    const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
+    EXPECT_EQ(
+        signatures,
+        (std::unordered_set<std::string>{"(bigint,bigint,R) -> R"}));
+    EXPECT_FALSE(complete);
+  }
+}
+
 TEST_F(ComparisonsTest, between) {
   EXPECT_EQ(between<int64_t>(2, 1, 3), true);
   EXPECT_EQ(between<int32_t>(2, 1, 3), true);
@@ -580,6 +616,32 @@ TEST_F(ComparisonsTest, testSIMDComparsion) {
   runSIMDCompareAndAssert<TypeKind::TIMESTAMP>(1024);
   runSIMDCompareAndAssert<TypeKind::VARCHAR>(686);
   runSIMDCompareAndAssert<TypeKind::VARBINARY>(777);
+}
+
+TEST_F(ComparisonsTest, sparseComparisonWords) {
+  constexpr vector_size_t size = 257;
+  const auto left =
+      makeFlatVector<int64_t>(size, [](auto row) { return row % 5; });
+  const auto right =
+      makeFlatVector<int64_t>(size, [](auto row) { return row % 7; });
+  const auto input = makeRowVector({left, right});
+  SelectivityVector rows(size, false);
+  for (const vector_size_t row : {1, 63, 65, 94, 127, 129, 191, 255}) {
+    rows.setValid(row, true);
+  }
+  rows.updateBounds();
+
+  for (const bool initialValue : {false, true}) {
+    VectorPtr result =
+        makeFlatVector<bool>(size, [&](auto /*row*/) { return initialValue; });
+    const auto actual =
+        evaluate<FlatVector<bool>>("lessthan(c0, c1)", input, rows, result);
+    const auto expected = makeFlatVector<bool>(size, [&](auto row) {
+      return rows.isValid(row) ? left->valueAt(row) < right->valueAt(row)
+                               : initialValue;
+    });
+    velox::test::assertEqualVectors(expected, actual);
+  }
 }
 
 TEST_F(ComparisonsTest, lessthan) {

@@ -53,7 +53,19 @@ class LambdaExpr : public SpecialForm {
     return body_;
   }
 
+  /// Names and types of the parameters.
+  const RowTypePtr& signature() const {
+    return signature_;
+  }
+
+  /// References to the columns of the input row that 'body_' uses.
+  const std::vector<std::shared_ptr<FieldReference>>& captures() const {
+    return capture_;
+  }
+
  protected:
+  void appendToString(std::string& out, ToStringContext& ctx) const override;
+
   void computeDistinctFields() override;
 
  private:
@@ -67,6 +79,7 @@ class LambdaExpr : public SpecialForm {
 
   void extractSubfieldsImpl(
       folly::F14FastMap<std::string, int32_t>* shadowedNames,
+      folly::F14FastSet<const Expr*>* visited,
       std::vector<common::Subfield>* subfields) const override;
 
   RowTypePtr signature_;

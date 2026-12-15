@@ -19,10 +19,16 @@ Map Functions
 
         SELECT map(array(1, 2), array(3, 4)); -- {[1, 2] -> [3, 4]}
 
+    Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
+    ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
+    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
+    the other maps keep their keys.
+
 .. spark:function:: map_concat(map1(K,V), map2(K,V), ..., mapN(K,V)) -> map(K,V)
 
     Returns the union of all the given maps. If a key is found in multiple given maps,
-    by default that key's value in the resulting map comes from the last one of those maps.
+    by default that key's value in the resulting map comes from the last one of those maps,
+    and the key keeps the position of its first occurrence.
     If configuration `throw_exception_on_duplicate_map_keys` is set true, throws exception
     for duplicate keys. Allows single map input.  ::
 
@@ -56,6 +62,11 @@ Map Functions
         SELECT map_from_arrays(array(1.0, 3.0), array('2', '4')); -- {1.0 -> 2, 3.0 -> 4}
         SELECT map_from_arrays(array(2, 1, 2), array('a', 'b', 'c')); -- {2 -> 'c', 1 -> 'b'}
 
+    Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
+    ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
+    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
+    the other maps keep their keys.
+
 .. spark:function:: map_from_entries(array(struct(K,V))) -> map(K,V)
 
     Returns a map created from the given array of entries. Throws exception if duplicate key or NULL
@@ -65,6 +76,10 @@ Map Functions
         SELECT map_from_entries(array(struct(1, 'a'), null)); -- {null}
         SELECT map_from_entries(array(struct(null, 'a'))); -- "map key cannot be null"
         SELECT map_from_entries(array(struct(1, 'a'), struct(1, 'b'))); -- "Duplicate map keys (1) are not allowed"
+
+    Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
+    ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
+    flag is set, the map holds its keys normalized to ``0.0`` and the canonical NaN.
 
 .. spark:function:: map_keys(x(K,V)) -> array(K)
 
@@ -77,8 +92,10 @@ Map Functions
 .. spark:function:: map_zip_with(map(K,V1), map(K,V2), function(K,V1,V2,V3)) -> map(K,V3)
 
     Merges the two given maps into a single map by applying ``function`` to the pair of values with the same key.
-    For keys only presented in one map, NULL will be passed as the value for the missing key. ::
+    For keys only presented in one map, NULL will be passed as the value for the missing key.
+    The result lists the keys of the first map in their order, then the keys only in the second map in their order. ::
 
+        SELECT map_keys(map_zip_with(map(3, 'a', 1, 'b'), map(2, 'c', 1, 'd'), (k, v1, v2) -> concat(v1, v2))); -- [3, 1, 2]
         SELECT map_zip_with(MAP(ARRAY[1, 2, 3], ARRAY['a', 'b', 'c']), -- {1 -> ad, 2 -> be, 3 -> cf}
                             MAP(ARRAY[1, 2, 3], ARRAY['d', 'e', 'f']),
                             (k, v1, v2) -> concat(v1, v2));
@@ -115,6 +132,11 @@ Map Functions
         SELECT transform_keys(map(1, 'a', 2, 'b'), (k, v) -> k + 10); -- {11 -> 'a', 12 -> 'b'}
         SELECT transform_keys(map(1, 'a', 2, 'b', 3, 'c'), (k, v) -> k % 2); -- {1 -> 'c', 0 -> 'b'} (LAST_WIN behavior)
         SELECT transform_keys(map(1, 'a', 2, 'b', 3, 'c'), (k, v) -> k % 2); -- "Duplicate map key was found: 1" (EXCEPTION behavior)
+
+    Top-level ``REAL`` and ``DOUBLE`` keys ``-0.0`` and ``0.0`` are the same key unless
+    ``spark.legacy_disable_map_key_normalization`` is set; all NaN values are one key either way. Unless that
+    flag is set, a map that has a repeated key holds its keys normalized to ``0.0`` and the canonical NaN, and
+    the other maps keep their keys.
 
 .. spark:function:: transform_values(map(K,V1), func) -> map(K,V2)
 

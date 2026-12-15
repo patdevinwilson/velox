@@ -1145,15 +1145,6 @@ void makeMonotonic(
   }
 }
 
-// The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
-// reaches the writer as Int64 but is left alone: its Velox representation is
-// not a plain integer.
-bool isIntegerKind(velox::TypeKind kind) {
-  return kind == velox::TypeKind::TINYINT ||
-      kind == velox::TypeKind::SMALLINT || kind == velox::TypeKind::INTEGER ||
-      kind == velox::TypeKind::BIGINT;
-}
-
 // Lowest value the kind can hold, so a non-decreasing column starts at the
 // bottom of its range instead of saturating a few hundred rows in.
 int64_t minValueOf(velox::TypeKind kind) {
@@ -1205,8 +1196,10 @@ std::vector<ColumnShape> drawColumnShapes(
     } else if (folly::Random::oneIn(5, rng)) {
       shapes.push_back(ColumnShape::kConstant);
     } else if (
-        isIntegerKind(schema->childAt(i)->kind()) &&
-        folly::Random::oneIn(4, rng)) {
+        // The signed integer kinds makeMonotonic can rewrite. TIMESTAMP also
+        // reaches the writer as Int64 but is left alone: its Velox
+        // representation is not a plain integer.
+        schema->childAt(i)->isIntegralKind() && folly::Random::oneIn(4, rng)) {
       shapes.push_back(
           folly::Random::oneIn(2, rng) ? ColumnShape::kNonDecreasing
                                        : ColumnShape::kNonIncreasing);
@@ -2712,11 +2705,10 @@ void NimbleWriterFuzzer::readAndVerify(
     auto scanSpec = std::make_shared<velox::common::ScanSpec>("root");
     scanSpec->addAllChildFields(*schema);
 
-    velox::dwio::common::ReaderOptions readerOptions(leafPool_.get());
+    velox::dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
     readerOptions.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
     readerOptions.setMetadataIoStats(
         std::make_shared<velox::io::IoStatistics>());
-    readerOptions.setScanSpec(scanSpec);
     auto reader = factory->createReader(
         std::make_unique<velox::dwio::common::BufferedInput>(
             readFile, velox::FileIoContext{.pool = leafPool_.get()}),
@@ -2724,8 +2716,11 @@ void NimbleWriterFuzzer::readAndVerify(
     checkSchema(*reader->rowType());
 
     velox::dwio::common::RowReaderOptions rowOptions;
-    rowOptions.setScanSpec(scanSpec);
     rowOptions.setRequestedType(schema);
+
+    // Covers the reads that nimble_scan_fast_path turns on, such as Constant
+    // chunks read in bulk.
+    rowOptions.setNimbleScanFastPath(true);
     auto rowReader = reader->createRowReader(rowOptions);
 
     auto result = velox::BaseVector::create(schema, 0, leafPool_.get());
@@ -3461,10 +3456,9 @@ void NimbleWriterFuzzer::verifyPointLookup(
   }
 
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
-  velox::dwio::common::ReaderOptions readerOptions(leafPool_.get());
+  velox::dwio::common::ReaderOptions readerOptions(leafPool_.get(), scanSpec);
   readerOptions.setDataIoStats(std::make_shared<velox::io::IoStatistics>());
   readerOptions.setMetadataIoStats(std::make_shared<velox::io::IoStatistics>());
-  readerOptions.setScanSpec(scanSpec);
   readerOptions.setNimbleLazyFileStats(lazyFileStats);
   auto reader =
       velox::dwio::common::getReaderFactory(
@@ -3485,8 +3479,11 @@ void NimbleWriterFuzzer::verifyPointLookup(
       fileStatsMode,
       options_.seed);
   velox::dwio::common::RowReaderOptions rowOptions;
-  rowOptions.setScanSpec(scanSpec);
   rowOptions.setRequestedType(schema);
+
+  // Covers the reads that nimble_scan_fast_path turns on: a Constant chunk's
+  // filter is tested once, and an IS NULL filter reads only the null bits.
+  rowOptions.setNimbleScanFastPath(true);
   auto rowReader = reader->createRowReader(rowOptions);
 
   size_t numRowsRead{0};

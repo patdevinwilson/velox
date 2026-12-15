@@ -734,6 +734,10 @@ class MetadataCallToSpecialForm : public exec::FunctionCallToSpecialForm {
     return metadata_;
   }
 
+  exec::SpecialFormSignatures signatures() const override {
+    return {};
+  }
+
  private:
   const exec::VectorFunctionMetadata metadata_;
 };
@@ -902,12 +906,16 @@ TEST_F(FunctionRegistryTest, registerAllScalarFunctionsOwnerArgument) {
       "all-scalar-team");
 
   // So do the ones registered by calling exec::registerStatefulVectorFunction
-  // directly instead of going through the macro.
+  // or exec::registerVectorFunction directly instead of going through the
+  // macro.
   EXPECT_EQ(
       exec::getVectorFunctionMetadata("owner_arg_all.regexp_replace")->owner,
       "all-scalar-team");
   EXPECT_EQ(
       exec::getVectorFunctionMetadata("owner_arg_all.array_sort")->owner,
+      "all-scalar-team");
+  EXPECT_EQ(
+      exec::getVectorFunctionMetadata("owner_arg_all.map_zip_with")->owner,
       "all-scalar-team");
 }
 

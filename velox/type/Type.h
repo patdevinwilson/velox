@@ -57,7 +57,7 @@ using column_index_t = uint32_t;
 constexpr column_index_t kConstantChannel =
     std::numeric_limits<column_index_t>::max();
 
-/// Velox type system supports a small set of SQL-compatible composeable types:
+/// Velox type system supports a small set of SQL-compatible composable types:
 /// BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, HUGEINT, REAL, DOUBLE, VARCHAR,
 /// VARBINARY, TIMESTAMP, ARRAY, MAP, ROW
 ///
@@ -65,7 +65,7 @@ constexpr column_index_t kConstantChannel =
 /// These logical definitions each serve slightly different purposes.
 /// These type sets are:
 /// - TypeKind, along with TypeTraits, in TypeKind.h
-/// - Type (RowType, BigIntType, ect.)
+/// - Type (RowType, BigIntType, etc.)
 /// - Templated Types (Row<T...>, Map<K, V>, ...)
 ///     C++ templated classes. Never instantiated, used to pass limited type
 ///     information into template parameters.
@@ -316,6 +316,20 @@ class Type : public Tree<const TypePtr>, public velox::ISerializable {
   bool isFixedWidth() const {
     return isFixedWidth_;
   }
+
+  /// Returns true for TINYINT, SMALLINT, INTEGER and BIGINT. Unlike
+  /// isTinyint() and the other kind checks, returns false for logical types
+  /// with an integer kind, such as DATE and DECIMAL.
+  bool isIntegral() const;
+
+  /// Returns true for the TINYINT, SMALLINT, INTEGER and BIGINT kinds, which
+  /// also back logical types such as DATE and DECIMAL.
+  bool isIntegralKind() const {
+    return isIntegralKind(kind());
+  }
+
+  /// Returns true for the TINYINT, SMALLINT, INTEGER and BIGINT kinds.
+  static bool isIntegralKind(TypeKind kind);
 
   static TypePtr create(const folly::dynamic& obj);
 

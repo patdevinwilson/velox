@@ -59,6 +59,28 @@ target_link_libraries(
 add_test(velox_wave_exec_test velox_wave_exec_test)
 set_tests_properties(velox_wave_exec_test PROPERTIES LABELS cuda_driver)
 
+add_executable(velox_wave_expression_fuzzer_test WaveExpressionFuzzerTest.cpp Main.cpp)
+
+target_link_libraries(
+  velox_wave_expression_fuzzer_test
+  velox_wave_exec
+  velox_wave_common
+  velox_exec
+  velox_exec_test_lib
+  velox_expression_fuzzer
+  velox_function_registry
+  velox_vector_fuzzer
+  GTest::gtest
+  Folly::folly
+  gflags::gflags
+  glog::glog
+  fmt::fmt
+  CUDA::cudart
+)
+
+add_test(velox_wave_expression_fuzzer_test velox_wave_expression_fuzzer_test)
+set_tests_properties(velox_wave_expression_fuzzer_test PROPERTIES LABELS cuda_driver)
+
 if(${VELOX_ENABLE_BENCHMARKS})
   add_executable(velox_wave_benchmark WaveBenchmark.cpp)
 
@@ -96,4 +118,112 @@ if(${VELOX_ENABLE_BENCHMARKS})
     fmt::fmt
     CUDA::cudart
   )
+endif()
+
+# The Nimble fuzzer, the training data generator and the decode benchmark read
+# and write Nimble files.
+if(${VELOX_ENABLE_NIMBLE})
+  add_library(velox_wave_training_data_generator CpuReaders.cpp TrainingDataGenerator.cpp)
+
+  target_link_libraries(
+    velox_wave_training_data_generator
+    velox_file
+    velox_memory
+    velox_type
+    velox_vector
+    nimble_common
+    nimble_encodings
+    nimble_velox_reader_factory
+    nimble_writer
+    Folly::folly
+    fmt::fmt
+  )
+
+  add_executable(velox_wave_training_data_generator_test TrainingDataGeneratorTest.cpp)
+
+  target_link_libraries(
+    velox_wave_training_data_generator_test
+    velox_wave_training_data_generator
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
+  add_test(velox_wave_training_data_generator_test velox_wave_training_data_generator_test)
+
+  add_executable(velox_wave_nimble_test NimbleScanTest.cpp Main.cpp)
+
+  # Nimble's directory-scoped definition does not reach this OSS test target.
+  target_compile_definitions(velox_wave_nimble_test PRIVATE DISABLE_META_INTERNAL_COMPRESSOR=1)
+
+  target_link_libraries(
+    velox_wave_nimble_test
+    velox_wave_nimble
+    velox_wave_mock_file
+    velox_wave_exec
+    velox_wave_common
+    velox_dwio_common
+    velox_exec
+    velox_exec_test_lib
+    velox_file
+    velox_hive_connector
+    velox_test_util
+    nimble_writer
+    GTest::gtest
+    Folly::folly
+    gflags::gflags
+    glog::glog
+    fmt::fmt
+    CUDA::cudart
+  )
+
+  add_test(velox_wave_nimble_test velox_wave_nimble_test)
+  set_tests_properties(velox_wave_nimble_test PROPERTIES LABELS cuda_driver)
+
+  add_executable(velox_wave_nimble_fuzzer_test NimbleFuzzerTest.cpp Main.cpp)
+
+  target_link_libraries(
+    velox_wave_nimble_fuzzer_test
+    velox_wave_nimble
+    velox_wave_exec
+    velox_wave_common
+    velox_exec
+    velox_exec_test_lib
+    velox_file
+    velox_hive_connector
+    velox_test_util
+    nimble_writer
+    GTest::gtest
+    Folly::folly
+    gflags::gflags
+    glog::glog
+    fmt::fmt
+    CUDA::cudart
+  )
+
+  add_test(velox_wave_nimble_fuzzer_test velox_wave_nimble_fuzzer_test)
+  set_tests_properties(velox_wave_nimble_fuzzer_test PROPERTIES LABELS cuda_driver)
+
+  if(${VELOX_ENABLE_BENCHMARKS})
+    add_executable(velox_wave_decode_benchmark DecodeBenchmark.cpp)
+
+    target_link_libraries(
+      velox_wave_decode_benchmark
+      velox_wave_training_data_generator
+      velox_wave_nimble
+      velox_wave_exec
+      velox_wave_common
+      velox_aggregates
+      velox_dwio_common
+      velox_exec
+      velox_exec_test_lib
+      velox_file
+      velox_hive_connector
+      velox_memory
+      Folly::folly
+      gflags::gflags
+      fmt::fmt
+      CUDA::cudart
+    )
+  endif()
 endif()

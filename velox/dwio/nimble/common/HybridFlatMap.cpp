@@ -68,42 +68,6 @@ std::string canonicalIntegerKey(std::string_view key) {
   return std::string(key);
 }
 
-// Returns whether key `lhs` sorts before key `rhs` in a group of keys of
-// `keyKind`: by value for canonical integer keys, so "9" before "10", and as
-// strings otherwise.
-bool groupKeyPrecedes(
-    ScalarKind keyKind,
-    std::string_view lhs,
-    std::string_view rhs) {
-  if (keyKind == ScalarKind::String || keyKind == ScalarKind::Binary ||
-      lhs.empty() || rhs.empty()) {
-    return lhs < rhs;
-  }
-  // Canonical integers have no leading zeros, so the longer of two
-  // non-negative keys is larger, and the longer of two negative keys smaller.
-  const bool lhsNegative = lhs.front() == '-';
-  const bool rhsNegative = rhs.front() == '-';
-  if (lhsNegative != rhsNegative) {
-    return lhsNegative;
-  }
-  if (lhs.size() != rhs.size()) {
-    return lhsNegative ? lhs.size() > rhs.size() : lhs.size() < rhs.size();
-  }
-  return lhsNegative ? rhs < lhs : lhs < rhs;
-}
-
-// Sorts `keys`, the keys of one group of `keyKind`, in key-presence bitmap
-// order (groupKeyPrecedes()). Grouped keys usually arrive sorted, so a sorted
-// group costs one comparison per key.
-void sortGroupKeys(ScalarKind keyKind, std::vector<std::string>& keys) {
-  const auto less = [keyKind](const std::string& lhs, const std::string& rhs) {
-    return groupKeyPrecedes(keyKind, lhs, rhs);
-  };
-  if (!std::is_sorted(keys.begin(), keys.end(), less)) {
-    std::sort(keys.begin(), keys.end(), less);
-  }
-}
-
 } // namespace
 
 std::string HybridFlatMap::canonicalKey(
@@ -181,7 +145,7 @@ HybridFlatMap::HybridFlatMap(
 
   // Reserves room for every grouped key, which can number in the thousands,
   // so the duplicate check never rehashes the set as it grows. The set views
-  // the keys of `groups`, so they are sorted only after every check.
+  // the keys of `groups`.
   folly::F14FastSet<std::string_view> keys;
   keys.reserve(totalNumKeys(groups));
   bool foundDefault{false};
@@ -221,9 +185,6 @@ HybridFlatMap::HybridFlatMap(
   NIMBLE_USER_CHECK(
       foundDefault, "Hybrid FlatMap must have exactly one Default group.");
 
-  for (auto& group : groups) {
-    sortGroupKeys(keyKind, group.groupKeys);
-  }
   groups_ = std::make_shared<const std::vector<Group>>(std::move(groups));
   groupedKeyIndex_ =
       std::make_shared<const folly::F14FastMap<std::string_view, size_t>>(
@@ -819,7 +780,81 @@ std::string toString(HybridFlatMap::KeyPresenceMode mode) {
       static_cast<int32_t>(mode));
 }
 
+void HybridFlatMapGroupLayout::clear() {
+  numNonNullRows = 0;
+  presentKeys.clear();
+  valueStarts.clear();
+}
+
 namespace detail {
+
+uint32_t checkHybridFlatMapGroupMetadata(
+    const HybridFlatMapGroupMetadata& metadata) {
+  // Readers count both key-presence sizes from the same stream, and pass an
+  // empty stream as no bitmap.
+  if (metadata.numAllKeyPresenceBits.has_value()) {
+    NIMBLE_CHECK_GT(
+        *metadata.numAllKeyPresenceBits,
+        0,
+        "Hybrid FlatMap readers must pass an empty key-presence bitmap as no "
+        "bitmap.");
+  } else {
+    NIMBLE_CHECK_EQ(
+        metadata.numSetKeyPresenceBits,
+        0,
+        "Hybrid FlatMap set key-presence bits must be 0 without a "
+        "key-presence bitmap.");
+  }
+
+  // The writer omits all-false in-map metadata. With no value streams, the
+  // group therefore has no entries in this decode run, even if key presence was
+  // retained to preserve the schema prefix.
+  if (metadata.numInMap == 0 && !metadata.hasValueStreams) {
+    if (metadata.listsKeys) {
+      NIMBLE_CHECK_FILE_EQ(
+          metadata.numKeys,
+          0,
+          "Hybrid FlatMap group lists keys without in-map rows.");
+    }
+    return 0;
+  }
+
+  if (metadata.numAllKeyPresenceBits.has_value()) {
+    NIMBLE_CHECK_FILE_LE(
+        *metadata.numAllKeyPresenceBits,
+        metadata.numKeys,
+        "Hybrid FlatMap key-presence count exceeds schema key count.");
+  }
+
+  // The returned row count locates each key's in-map bits before
+  // decodeHybridFlatMapGroupLayout() walks the keys, so the number of present
+  // keys comes from the metadata, not from that walk.
+  const uint32_t numPresentKeys = metadata.numPresentKeys();
+
+  // The group has in-map rows or value streams here, which need a present key.
+  if (numPresentKeys == 0) {
+    NIMBLE_CHECK_FILE_EQ(
+        metadata.numInMap,
+        0,
+        "Hybrid FlatMap group has in-map rows without present keys.");
+    NIMBLE_CHECK_FILE(
+        !metadata.hasValueStreams,
+        "Hybrid FlatMap group has value streams without present keys.");
+    return 0;
+  }
+  NIMBLE_CHECK_FILE_NE(
+      metadata.numInMap,
+      0,
+      "Hybrid FlatMap group with present keys is missing in-map rows.");
+  NIMBLE_CHECK_FILE_EQ(
+      metadata.numInMap % numPresentKeys,
+      0,
+      "Hybrid FlatMap in-map count is not divisible by present key "
+      "count.");
+
+  // Each present key has one in-map bit per non-null map.
+  return metadata.numInMap / numPresentKeys;
+}
 
 void checkHybridFlatMapGroupKeys(
     uint32_t groupId,

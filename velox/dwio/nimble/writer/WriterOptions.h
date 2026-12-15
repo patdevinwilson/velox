@@ -59,6 +59,7 @@ struct WriterOptions {
         .blockBitPackingBlockSize = blockBitPackingBlockSize,
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
+        .mainlyConstantNestedEstimate = mainlyConstantNestedEstimate,
         .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
         .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
         .fixedBitWidthTypedLanesOpenzlLevel =
@@ -250,9 +251,10 @@ struct WriterOptions {
   bool skipConstantFlatMapInMapStreams{false};
 
   /// Columns that should be encoded as dictionary arrays
-  /// NOTE: For each column, ALL the arrays inside this column will be encoded
-  /// using dictionary arrays. In the future we'll have finer control on
-  /// individual arrays within a column.
+  /// NOTE: For each column, ALL the arrays of scalars inside this column will
+  /// be encoded using dictionary arrays. Arrays of complex types, such as the
+  /// outer array of ARRAY(ARRAY(BIGINT)), stay plain arrays. In the future
+  /// we'll have finer control on individual arrays within a column.
   folly::F14FastSet<std::string> dictionaryArrayColumns{};
 
   /// Columns that should be encoded as dictionary map
@@ -345,6 +347,12 @@ struct WriterOptions {
   /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
   /// without consulting the Nimble team (oncall: dwios).
   bool sortDictionaryAlphabet{false};
+
+  /// When true, MainlyConstant size estimates price their children with the
+  /// nested candidates. See Encoding::Options::mainlyConstantNestedEstimate.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  bool mainlyConstantNestedEstimate{false};
 
   /// Stores eligible FixedBitWidth chunks as typed lanes (see
   /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the

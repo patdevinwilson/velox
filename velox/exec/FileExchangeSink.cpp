@@ -16,11 +16,13 @@
 
 #include "velox/exec/FileExchangeSink.h"
 
+#include <folly/String.h>
 #include <folly/dynamic.h>
 #include <folly/hash/Checksum.h>
 #include <folly/json.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/FileExchange.h"
 #include "velox/exec/FileExchangeFormat.h"
 
 namespace facebook::velox::exec {
@@ -66,7 +68,10 @@ std::string FileExchangeSink::partitionDir(int32_t partition) const {
 }
 
 std::string FileExchangeSink::partitionFile(int32_t partition) const {
-  return fmt::format("{}/{}.bin", partitionDir(partition), taskId_);
+  return fmt::format(
+      "{}/{}.bin",
+      partitionDir(partition),
+      folly::uriEscape<std::string>(taskId_));
 }
 
 FileExchangeSink::PartitionWriter& FileExchangeSink::partitionWriter(
@@ -121,6 +126,10 @@ void FileExchangeSink::append(
 CommittedExchangeOutput FileExchangeSink::finish() {
   std::lock_guard<std::mutex> lock(mutex_);
   VELOX_CHECK(!closed_, "File exchange sink is already closed");
+  VELOX_CHECK(
+      FileExchange::isLive(rootDir_),
+      "File exchange sink must commit into a live exchange: {}",
+      rootDir_);
 
   CommittedExchangeOutput output;
   for (int32_t partition = 0; partition < numPartitions_; ++partition) {
@@ -151,16 +160,24 @@ folly::F14FastMap<std::string, int64_t> FileExchangeSink::stats() const {
   };
 }
 
+// static
 std::shared_ptr<ExchangeSink> FileExchangeSink::create(
-    const std::string& config,
+    const core::PartitionedOutputNode& output,
+    int32_t numPartitions,
     const std::string& taskId,
+    const std::string& transportOptions,
     memory::MemoryPool* /*pool*/) {
-  auto parsed = folly::parseJson(config);
+  VELOX_CHECK(
+      !transportOptions.empty(),
+      "File exchange sink transport options must name a root directory: {}",
+      output.id());
+  auto rootDir = folly::parseJson(transportOptions)["rootDir"].asString();
+  VELOX_CHECK(
+      FileExchange::isLive(rootDir),
+      "File exchange sink must write into a live exchange: {}",
+      rootDir);
   return std::make_shared<FileExchangeSink>(
-      parsed["rootDir"].asString(),
-      parsed["exchangeId"].asString(),
-      taskId,
-      parsed["numPartitions"].asInt());
+      std::move(rootDir), output.id(), taskId, numPartitions);
 }
 
 } // namespace facebook::velox::exec
